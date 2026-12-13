@@ -6,6 +6,7 @@ import requests
 import paho.mqtt.client as mqtt
 import threading
 import pyaudio
+from audio_inputs import input_devices, select_input
 import opuslib
 import socket
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -216,13 +217,9 @@ class AudioThread(QThread):
     def list_audio_devices(self):
         """列出可用的音频设备"""
         try:
-            info = self.audio.get_host_api_info_by_index(0)
-            numdevices = info.get('deviceCount')
             self.log_message.emit("可用的音频输入设备:")
-            for i in range(0, numdevices):
-                device_info = self.audio.get_device_info_by_host_api_device_index(0, i)
-                if device_info.get('maxInputChannels') > 0:
-                    self.log_message.emit(f"输入设备 {i}: {device_info.get('name')}")
+            for index, name in input_devices(self.audio):
+                self.log_message.emit(f"输入设备 {index}: {name}")
         except Exception as e:
             self.log_message.emit(f"列出音频设备错误: {e}")
 
@@ -624,12 +621,6 @@ class MainWindow(QMainWindow):
         # 加载设置
         self.settings = QSettings("XiaozhiGUI", "Settings")
         saved_mac = self.settings.value("mac_address", "")
-        saved_device = self.settings.value("input_device", None)
-        if saved_device:
-            try:
-                saved_device = int(saved_device)
-            except:
-                saved_device = None
 
         # 如果没有保存的MAC地址，显示对话框
         if not saved_mac:
@@ -687,6 +678,7 @@ class MainWindow(QMainWindow):
         control_layout = QHBoxLayout()
 
         self.talk_button = QPushButton("按住说话")
+        self.talk_button.setEnabled(False)
         self.talk_button.setCheckable(True)
         self.talk_button.pressed.connect(self.on_talk_pressed)
         self.talk_button.released.connect(self.on_talk_released)
@@ -707,13 +699,6 @@ class MainWindow(QMainWindow):
 
         # 初始化设备列表
         self.refresh_devices()
-
-        # 如果有保存的设备，设置它
-        if saved_device is not None:
-            index = self.device_combo.findData(saved_device)
-            if index >= 0:
-                self.device_combo.setCurrentIndex(index)
-                self.audio_thread.set_input_device(saved_device)
 
         # 设备选择变更事件
         self.device_combo.currentIndexChanged.connect(self.on_device_changed)
@@ -768,37 +753,43 @@ class MainWindow(QMainWindow):
 
     def refresh_devices(self):
         """刷新音频设备列表"""
-        self.device_combo.clear()
-
+        saved = self.settings.value("input_device", None)
         try:
             audio = pyaudio.PyAudio()
-            info = audio.get_host_api_info_by_index(0)
-            numdevices = info.get('deviceCount')
-
-            self.add_log("可用的音频输入设备:")
-            for i in range(0, numdevices):
-                device_info = audio.get_device_info_by_host_api_device_index(0, i)
-                if device_info.get('maxInputChannels') > 0:
-                    device_name = device_info.get('name')
-                    self.device_combo.addItem(f"{i}: {device_name}", i)
-                    self.add_log(f"输入设备 {i}: {device_name}")
-
-            audio.terminate()
-
-            if self.device_combo.count() == 0:
-                self.add_log("未找到输入设备!")
-                self.talk_button.setEnabled(False)
-            else:
-                self.talk_button.setEnabled(True)
-
+            try:
+                devices = input_devices(audio)
+                try:
+                    default = audio.get_default_input_device_info()["index"]
+                except (OSError, KeyError):
+                    default = None
+            finally:
+                audio.terminate()
         except Exception as e:
             self.add_log(f"刷新设备列表错误: {e}")
+            return
+
+        # Do not let clear/addItem temporarily overwrite the user's preference.
+        previous = self.device_combo.blockSignals(True)
+        try:
+            self.device_combo.clear()
+            for index, name in devices:
+                self.device_combo.addItem(f"{index}: {name}", index)
+            choice = select_input(devices, saved, default)
+            self.talk_button.setEnabled(choice is not None)
+            if choice is None:
+                self.add_log("未找到输入设备!")
+                self.audio_thread.set_input_device(None)
+                return
+            self.device_combo.setCurrentIndex(self.device_combo.findData(choice))
+            self.audio_thread.set_input_device(choice)
+        finally:
+            self.device_combo.blockSignals(previous)
 
     def on_device_changed(self, index):
         """设备选择变更事件"""
         if index >= 0:
             device_index = self.device_combo.itemData(index)
-            self.add_log(f"选择音频输入设备: {device_index}")
+            self.add_log(f"选择音频输入设备: {device_index}（下次打开录音流时生效）")
             self.audio_thread.set_input_device(device_index)
             self.settings.setValue("input_device", device_index)
 
